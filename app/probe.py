@@ -174,8 +174,11 @@ class UdpProbeNetwork:
             "received_by": ep.name,
             "neighbour_address": ep.address,
             "declared_next_hop": payload.get("next_hop"),
+            "business_next_hop": payload.get("business_next_hop"),
             "destination": payload.get("destination"),
             "prefix": payload.get("prefix"),
+            "chain_hops": payload.get("chain_hops", 1),
+            "chain": payload.get("chain") or [],
             "source_address": addr[0],
             "source_port": addr[1],
         }
@@ -197,8 +200,19 @@ class UdpProbeNetwork:
         destination: str,
         next_hop: str,
         prefix: str,
+        business_next_hop: Optional[str] = None,
+        chain: Optional[List[dict]] = None,
     ) -> dict:
+        """Send one probe datagram to ``neighbour``'s local endpoint.
+
+        For a recursively resolved chain ``neighbour`` is the chain-tail
+        egress neighbour and ``next_hop`` is the tail route's next hop (the
+        address the packet is actually forwarded toward); ``chain`` is the
+        hop-by-hop resolution trail embedded in the datagram for receipt
+        comparison.
+        """
         probe_id = uuid.uuid4().hex
+        chain = chain or []
         ep = self.endpoint_for(neighbour)
         target_port = ep.port if ep is not None else None
         # A real BGP next hop would be the routed address.  Locally we can only
@@ -239,7 +253,10 @@ class UdpProbeNetwork:
             "neighbour": neighbour,
             "destination": destination,
             "next_hop": next_hop,
+            "business_next_hop": business_next_hop or next_hop,
             "prefix": prefix,
+            "chain_hops": len(chain),
+            "chain": chain,
         }
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         event = threading.Event()

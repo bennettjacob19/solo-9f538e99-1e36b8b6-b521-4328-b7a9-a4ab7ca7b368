@@ -1,0 +1,25 @@
+# Local Python environment and caches (the image installs its own deps)
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# VCS / editor / OS noise
+.git/
+.gitignore
+.dockerignore
+*.md
+!README.md
+
+# Test and rehearsal harnesses run on the host against the published port;
+# the runtime image only needs requirements.txt and app/.
+tests/
+scripts/
+
+# Local logs / scratch
+*.log
+/tmp/

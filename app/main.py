@@ -22,7 +22,6 @@ from .drill import (
     Drill,
     DrillError,
     ManualClock,
-    plan_probe,
 )
 from .probe import LOOPBACK, UdpProbeNetwork
 
@@ -49,6 +48,24 @@ class AnnounceIn(BaseModel):
     prefix: str = Field(..., description="IPv4 prefix to announce", examples=["10.10.0.0/16"])
     next_hop: Optional[str] = Field(None, description="Next-hop IPv4; defaults to the neighbour's address")
     session: Optional[int] = Field(None, description="Session generation; defaults to the current one")
+    recursive: bool = Field(
+        False,
+        description=(
+            "Set true to enable recursive next-hop resolution for this IPv4 route: "
+            "its next hop is resolved again against the routing table hop by hop "
+            "(candidates are tried in selection order; loops/broken/depth candidates "
+            "fall through). The chain ends at an ordinary route flagged "
+            "recursive=false; the probe is sent to that tail neighbour's local UDP endpoint."
+        ),
+    )
+    # Accepted aliases for the same optional marker.
+    recursive_next_hop: Optional[bool] = Field(
+        None, description="Alias for `recursive`: resolve this route's next hop recursively."
+    )
+    recurse: Optional[bool] = Field(None, description="Alias for `recursive`.")
+
+    def recursive_enabled(self) -> bool:
+        return bool(self.recursive or self.recursive_next_hop or self.recurse)
 
 
 class WithdrawIn(BaseModel):
@@ -111,17 +128,23 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
         title="BGP Graceful Restart Forwarding Drill",
         description=(
             "Dual-neighbour IPv4 drill for validating forwarding while the primary "
-            "BGP neighbour restarts gracefully.\n\n"
+            "BGP neighbour restarts gracefully, plus recursive next-hop resolution.\n\n"
             "1. POST `/setup` (or `/neighbours`) to enter primary/secondary "
-            "neighbours, their addresses and priorities.\n"
-            "2. POST `/neighbours/{name}/announce` to load prefixes.\n"
+            "neighbours, their addresses and priorities; add further neighbours with "
+            "POST `/neighbours` to stand in for transit/relay peers.\n"
+            "2. POST `/neighbours/{name}/announce` to load prefixes.  Set "
+            "`\"recursive\": true` on a route whose next hop must be resolved through "
+            "other routes; the resolver walks candidates in selection order at every "
+            "hop and falls back past loops, broken chains and chains over 8 indirect "
+            "hops until it reaches an ordinary (recursive=false) tail route.\n"
             "3. POST `/neighbours/{name}/restart` with a grace period: the primary's "
             "routes are retained as stale and keep forwarding; the old session's "
             "messages are ignored, while new-session updates apply immediately.\n"
             "4. Re-announce, withdraw, POST `/neighbours/{name}/end-of-rib`, or "
-            "POST `/clock/advance`.\n"
-            "5. POST `/probe` with a destination to select a route (longest prefix, "
-            "then neighbour priority) and send a local UDP datagram."
+            "POST `/clock/advance`; later lookups/probes always use the updated state.\n"
+            "5. GET `/lookup` for the hit business prefix, hop-by-hop chain and tail "
+            "egress neighbour; POST `/probe` sends a real local UDP datagram to that "
+            "tail neighbour's endpoint and reports who actually received it."
         ),
         version="1.0.0",
         lifespan=lifespan,
@@ -132,6 +155,43 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
 
     def fail(exc: DrillError) -> HTTPException:
         return HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    def selected_dict(sel) -> dict:
+        return {
+            "neighbour": sel.neighbour,
+            "prefix": sel.prefix,
+            "length": sel.length,
+            "next_hop": sel.next_hop,
+            "priority": sel.priority,
+            "stale": sel.stale,
+            "recursive": sel.recursive,
+        }
+
+    def resolution_dict(path) -> dict:
+        return {
+            "usable": path.usable,
+            "reason": path.reason,
+            "destination": path.destination,
+            "indirect_hops": path.indirect_hops,
+            "max_indirect_hops": path.max_indirect_hops,
+            "egress_neighbour": path.egress_neighbour,
+            "egress_next_hop": path.egress_next_hop,
+            "hops": [
+                {
+                    "index": h.index,
+                    "kind": h.kind,
+                    "neighbour": h.neighbour,
+                    "prefix": h.prefix,
+                    "length": h.length,
+                    "next_hop": h.next_hop,
+                    "priority": h.priority,
+                    "stale": h.stale,
+                    "recursive": h.recursive,
+                }
+                for h in path.hops
+            ],
+            "fallbacks": path.attempts,
+        }
 
     def neighbour_summary(nb) -> dict:
         st = app_state()
@@ -293,12 +353,17 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
     # Route messages
     # -----------------------------------------------------------------
 
-    @app.post("/neighbours/{name}/announce", tags=["routes"], summary="Announce or re-announce a prefix")
+    @app.post("/neighbours/{name}/announce", tags=["routes"], summary="Announce or re-announce a prefix (optionally with recursive next-hop)")
     def announce(name: str, payload: AnnounceIn) -> dict:
         st = app_state()
+        recursive_flag = payload.recursive_enabled()
         try:
             route, applied, action = st.drill.announce(
-                name, prefix=payload.prefix, next_hop=payload.next_hop, session=payload.session
+                name,
+                prefix=payload.prefix,
+                next_hop=payload.next_hop,
+                session=payload.session,
+                recursive=recursive_flag,
             )
         except DrillError as exc:
             raise fail(exc) from exc
@@ -306,6 +371,7 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
             "neighbour": name,
             "prefix": str(route.prefix.network()) if route is not None else payload.prefix,
             "next_hop": route.next_hop if route is not None else None,
+            "recursive": route.recursive if route is not None else payload.recursive,
             "session": route.session if route is not None else payload.session,
             "applied": applied,
             "action": action,
@@ -327,70 +393,103 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
             "current_session": st.drill.neighbours[name].session,
         }
 
-    @app.get("/lookup", tags=["routes"], summary="Longest-prefix match for a destination")
+    @app.get("/lookup", tags=["routes"], summary="Longest-prefix match with recursive next-hop chain resolution")
     def lookup(destination: str = Query(..., examples=["10.10.4.5"])) -> dict:
         try:
-            route = app_state().drill.select(destination)
+            path = app_state().drill.resolve(destination)
         except DrillError as exc:
             raise fail(exc) from exc
-        if route is None:
-            return {"destination": destination, "matched": None}
+        resolution = resolution_dict(path)
         return {
-            "destination": destination,
-            "matched": {
-                "neighbour": route.neighbour,
-                "prefix": route.prefix,
-                "length": route.length,
-                "next_hop": route.next_hop,
-                "priority": route.priority,
-                "stale": route.stale,
-            },
+            "destination": path.destination,
+            "matched": selected_dict(path.business) if path.business is not None else None,
+            # Convenience aliases for the hop-by-hop chain / tail egress.
+            "hops": resolution["hops"],
+            "chain": resolution["hops"],
+            "egress_neighbour": path.egress_neighbour,
+            "egress_next_hop": path.egress_next_hop,
+            "resolution": resolution,
         }
 
     # -----------------------------------------------------------------
     # Probe
     # -----------------------------------------------------------------
 
-    @app.post("/probe", tags=["probe"], summary="Select a route and send a local UDP probe")
+    @app.post("/probe", tags=["probe"], summary="Resolve the route chain and send a local UDP probe to the tail neighbour")
     def probe(payload: ProbeIn) -> JSONResponse:
         st = app_state()
         try:
-            plan = plan_probe(payload.destination, st.drill.select)
+            path = st.drill.resolve(payload.destination)
         except DrillError as exc:
             raise fail(exc) from exc
-        if not plan["sent"]:
+
+        resolution = resolution_dict(path)
+        if not path.usable or path.business is None:
+            # No matching route at all, or every candidate chain looped/broke/
+            # exceeded the hop limit: nothing is sent.
             return JSONResponse(
                 status_code=200,
                 content={
-                    "destination": plan["destination"],
+                    "destination": path.destination,
                     "sent": False,
-                    "reason": "no route",
-                    "selected_neighbour": None,
-                    "next_hop": None,
-                    "used_stale_route": False,
+                    "reason": path.reason or "no route",
+                    "selected_neighbour": path.business.neighbour if path.business else None,
+                    "next_hop": path.business.next_hop if path.business else None,
+                    "prefix": path.business.prefix if path.business else None,
+                    "prefix_length": path.business.length if path.business else None,
+                    "priority": path.business.priority if path.business else None,
+                    "used_stale_route": path.business.stale if path.business else False,
+                    "recursive": path.business.recursive if path.business else False,
+                    "egress_neighbour": None,
+                    "egress_next_hop": None,
+                    "chain_hops": 0,
+                    "indirect_hops": 0,
+                    "hops": [],
+                    "chain": [],
                     "received_neighbour": None,
+                    "received": False,
                     "udp": None,
+                    "resolution": resolution,
                 },
             )
-        route = plan["route"]
+
+        biz = path.business
+        chain = resolution["hops"]
         udp = st.network.send(
-            neighbour=route.neighbour,
-            destination=plan["destination"],
-            next_hop=route.next_hop,
-            prefix=route.prefix,
+            neighbour=path.egress_neighbour,  # type: ignore[arg-type]
+            destination=path.destination,
+            next_hop=path.egress_next_hop,  # type: ignore[arg-type]
+            prefix=biz.prefix,
+            business_next_hop=biz.next_hop,
+            chain=chain,
         )
+        if path.indirect_hops > 0:
+            reason = "recursive chain resolved"
+        else:
+            reason = "route selected"
         return JSONResponse(
             status_code=200,
             content={
-                "destination": plan["destination"],
+                "destination": path.destination,
                 "sent": udp["sent"],
-                "reason": plan["reason"] if udp["sent"] else (udp["error"] or "udp send failed"),
-                "selected_neighbour": route.neighbour,
-                "next_hop": route.next_hop,
-                "prefix": route.prefix,
-                "prefix_length": route.length,
-                "priority": route.priority,
-                "used_stale_route": route.stale,
+                "reason": reason if udp["sent"] else (udp["error"] or "udp send failed"),
+                # The business prefix that was hit (top of the chain).
+                "selected_neighbour": biz.neighbour,
+                "next_hop": biz.next_hop,
+                "prefix": biz.prefix,
+                "prefix_length": biz.length,
+                "priority": biz.priority,
+                "used_stale_route": biz.stale,
+                "recursive": biz.recursive,
+                # Chain-tail egress: the neighbour whose local UDP endpoint
+                # actually receives the datagram in the faithful loopback case.
+                "egress_neighbour": path.egress_neighbour,
+                "egress_next_hop": path.egress_next_hop,
+                "chain_hops": len(path.hops),
+                "indirect_hops": path.indirect_hops,
+                "hops": chain,
+                "chain": chain,
+                "resolution": resolution,
                 "received_neighbour": udp["received_by"],
                 "received": udp["received"],
                 "udp_target": udp["target"],

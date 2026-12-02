@@ -14,7 +14,16 @@ restarts its BGP session:
   route selection at once;
 * lookups are longest-prefix-match, with same-prefix ties broken by the
   neighbour priority;
-* probes are UDP datagrams sent to the selected next hop.
+* probes are UDP datagrams sent to the selected next hop;
+* a route may carry the optional ``recursive`` flag: its next hop is then not
+  treated as a directly attached address but resolved again against the same
+  routing table.  Every recursion layer walks *all* matching candidates in the
+  ordinary selection order (longest prefix, priority, received seq, name) and
+  falls through to the next candidate when one loops, is broken (its next hop
+  matches no route), or would push the chain past
+  :data:`MAX_INDIRECT_HOPS` indirect hops.  Resolution always ends at an
+  unflagged ordinary route, whose neighbour is the chain-tail egress.  The
+  whole chain is resolved from one locked view of the routing state.
 
 This module is pure Python (no I/O) so the FastAPI layer and tests can drive
 it directly.
@@ -25,7 +34,10 @@ from __future__ import annotations
 import ipaddress
 import threading
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+#: Maximum number of recursive (flagged) routes allowed in one chain.
+MAX_INDIRECT_HOPS = 8
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -91,6 +103,9 @@ class Route:
     refreshed: bool = True
     announced_at: float = 0.0
     refreshed_at: Optional[float] = None
+    # When True the route's next hop must be resolved recursively through
+    # other routes instead of being used as the direct forwarding address.
+    recursive: bool = False
 
 
 @dataclass
@@ -132,6 +147,39 @@ class SelectedRoute:
     next_hop: str
     priority: int
     stale: bool
+    recursive: bool = False
+
+
+@dataclass(frozen=True)
+class Hop:
+    """One route on a resolved forwarding chain, ordered business -> tail."""
+
+    index: int
+    kind: str  # "business" | "recursive" | "tail"
+    neighbour: str
+    prefix: str
+    length: int
+    next_hop: str
+    priority: int
+    stale: bool
+    recursive: bool
+
+
+@dataclass
+class Resolution:
+    """Result of resolving a destination to a complete next-hop chain."""
+
+    destination: str
+    usable: bool
+    reason: Optional[str]
+    business: Optional[SelectedRoute]
+    hops: List[Hop]
+    egress_neighbour: Optional[str]
+    egress_next_hop: Optional[str]
+    indirect_hops: int
+    max_indirect_hops: int = MAX_INDIRECT_HOPS
+    #: Why each rejected candidate was skipped, in traversal order.
+    attempts: List[Dict[str, Any]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -388,6 +436,7 @@ class Drill:
         prefix: str,
         next_hop: Optional[str] = None,
         session: Optional[int] = None,
+        recursive: bool = False,
     ) -> Tuple[Optional[Route], bool, str]:
         """Announce or refresh a prefix from a neighbour.
 
@@ -395,6 +444,11 @@ class Drill:
         session generation is silently ignored, as BGP GR requires: nothing is
         installed or refreshed and ``applied`` is ``False`` with
         ``action == "ignored old-session update"``.
+
+        When ``recursive`` is true the installed route's next hop is resolved
+        recursively through the routing table by :meth:`resolve`; a
+        re-announce with the flag changed replaces it and takes effect on the
+        next lookup/probe.
         """
         with self._lock:
             nb = self._get(name)
@@ -412,6 +466,8 @@ class Drill:
                 ipaddress.IPv4Address(hop)
             except ValueError as exc:
                 raise BadRequest(f"next_hop {hop!r} is not a valid IPv4 address: {exc}") from exc
+            if not isinstance(recursive, bool):
+                raise BadRequest("recursive must be a boolean")
             key = str(pfx.network())
             now = self.clock.now()
             previous = nb.routes.get(key)
@@ -423,6 +479,7 @@ class Drill:
                 refreshed=True,
                 announced_at=now,
                 refreshed_at=now,
+                recursive=recursive,
             )
             nb.routes[key] = route
             if previous is not None and not previous.refreshed:
@@ -433,7 +490,11 @@ class Drill:
                 action = "added route"
                 if nb.restarting:
                     action = "added route on new session"
-            self._event("announce", f"{action} {key} via {hop}", name)
+            self._event(
+                "announce",
+                f"{action} {key} via {hop}" + (" (recursive next-hop)" if recursive else ""),
+                name,
+            )
             return route, True, action
 
     def withdraw(
@@ -490,6 +551,7 @@ class Drill:
                 next_hop=route.next_hop,
                 priority=nb.priority,
                 stale=not route.refreshed,
+                recursive=route.recursive,
             )
 
     @staticmethod
@@ -501,6 +563,306 @@ class Drill:
         if a.received_seq != b.received_seq:
             return a.received_seq > b.received_seq
         return anb.name < bnb.name
+
+    # -- recursive next-hop resolution ------------------------------------
+
+    @staticmethod
+    def _route_id(nb: Neighbour, route: Route) -> Tuple[str, str]:
+        """Stable identity of a route entry within one resolved state view."""
+        return (nb.name, str(route.prefix.network()))
+
+    def _matching_candidates(
+        self, ip: ipaddress.IPv4Address
+    ) -> List[Tuple[Route, Neighbour]]:
+        """All routes containing ``ip`` in the ordinary selection order.
+
+        The ordering is exactly :meth:`_better` (longest prefix, then neighbour
+        priority, then most-recently received, then neighbour name).
+        """
+        matches: List[Tuple[Route, Neighbour]] = []
+        for nb in self.neighbours.values():
+            for route in nb.routes.values():
+                if route.prefix.contains(ip):
+                    matches.append((route, nb))
+        matches.sort(
+            key=lambda rn: (
+                -rn[0].prefix.length,
+                -rn[1].priority,
+                -rn[0].received_seq,
+                rn[1].name,
+            )
+        )
+        return matches
+
+    @staticmethod
+    def _selected(route: Route, nb: Neighbour) -> SelectedRoute:
+        return SelectedRoute(
+            neighbour=nb.name,
+            prefix=str(route.prefix.network()),
+            length=route.prefix.length,
+            next_hop=route.next_hop,
+            priority=nb.priority,
+            stale=not route.refreshed,
+            recursive=route.recursive,
+        )
+
+    @staticmethod
+    def _hop(index: int, kind: str, route: Route, nb: Neighbour) -> Hop:
+        return Hop(
+            index=index,
+            kind=kind,
+            neighbour=nb.name,
+            prefix=str(route.prefix.network()),
+            length=route.prefix.length,
+            next_hop=route.next_hop,
+            priority=nb.priority,
+            stale=not route.refreshed,
+            recursive=route.recursive,
+        )
+
+    @staticmethod
+    def _attempt(
+        layer: str,
+        target: str,
+        reason: str,
+        detail: str,
+        route: Optional[Route] = None,
+        nb: Optional[Neighbour] = None,
+    ) -> Dict[str, Any]:
+        item: Dict[str, Any] = {
+            "layer": layer,
+            "target": target,
+            "reason": reason,
+            "detail": detail,
+            "candidate_neighbour": nb.name if nb is not None else None,
+            "candidate_prefix": str(route.prefix.network()) if route is not None else None,
+            "candidate_next_hop": route.next_hop if route is not None else None,
+        }
+        return item
+
+    def resolve(self, destination: str) -> Resolution:
+        """Resolve ``destination`` to a complete recursive forwarding chain.
+
+        The whole walk runs under the model lock, so every hop is resolved
+        from the same routing-state snapshot.  At every layer the matching
+        candidates are tried in ordinary selection order; a candidate that
+        loops, cannot be resolved further, or exceeds
+        :data:`MAX_INDIRECT_HOPS` indirect hops is skipped and the next
+        candidate is tried at that same layer.  The chain succeeds only when
+        an unflagged ordinary route is reached.
+        """
+        with self._lock:
+            try:
+                dest = ipaddress.IPv4Address(destination.strip())
+            except ValueError as exc:
+                raise BadRequest(
+                    f"destination {destination!r} is not a valid IPv4 address: {exc}"
+                ) from exc
+
+            attempts: List[Dict[str, Any]] = []
+            business_candidates = self._matching_candidates(dest)
+            if not business_candidates:
+                return Resolution(
+                    destination=str(dest),
+                    usable=False,
+                    reason="no route",
+                    business=None,
+                    hops=[],
+                    egress_neighbour=None,
+                    egress_next_hop=None,
+                    indirect_hops=0,
+                    attempts=attempts,
+                )
+
+            # The top layer: the business prefix match itself.  Ordinary
+            # (unflagged) routes are immediately usable and behave exactly as
+            # before recursion was introduced.
+            for biz_route, biz_nb in business_candidates:
+                biz_id = self._route_id(biz_nb, biz_route)
+                biz_selected = self._selected(biz_route, biz_nb)
+                if not biz_route.recursive:
+                    return Resolution(
+                        destination=str(dest),
+                        usable=True,
+                        reason=None,
+                        business=biz_selected,
+                        hops=[self._hop(0, "business", biz_route, biz_nb)],
+                        egress_neighbour=biz_nb.name,
+                        egress_next_hop=biz_route.next_hop,
+                        indirect_hops=0,
+                        attempts=attempts,
+                    )
+
+                # Flagged business route: its next hop needs recursion.  The
+                # business route itself is the first indirect hop.
+                downstream = self._resolve_layer(
+                    biz_route.next_hop,
+                    layer="business next-hop",
+                    chain_ids=[biz_id],
+                    indirect_count=1,
+                    attempts=attempts,
+                )
+                if downstream is not None:
+                    hops = [self._hop(0, "business", biz_route, biz_nb)]
+                    hops.extend(
+                        Hop(
+                            index=i + 1,
+                            kind=h.kind,
+                            neighbour=h.neighbour,
+                            prefix=h.prefix,
+                            length=h.length,
+                            next_hop=h.next_hop,
+                            priority=h.priority,
+                            stale=h.stale,
+                            recursive=h.recursive,
+                        )
+                        for i, h in enumerate(downstream)
+                    )
+                    tail = hops[-1]
+                    return Resolution(
+                        destination=str(dest),
+                        usable=True,
+                        reason=None,
+                        business=biz_selected,
+                        hops=hops,
+                        egress_neighbour=tail.neighbour,
+                        egress_next_hop=tail.next_hop,
+                        indirect_hops=sum(1 for h in hops if h.recursive),
+                        attempts=attempts,
+                    )
+                attempts.append(
+                    self._attempt(
+                        "business",
+                        str(dest),
+                        "chain_unresolved",
+                        f"business route {biz_route.prefix} via {biz_route.next_hop} "
+                        "has no recursive chain to an ordinary route",
+                        biz_route,
+                        biz_nb,
+                    )
+                )
+
+            best_route, best_nb = business_candidates[0]
+            return Resolution(
+                destination=str(dest),
+                usable=False,
+                reason="no usable recursive chain",
+                business=self._selected(best_route, best_nb),
+                hops=[],
+                egress_neighbour=None,
+                egress_next_hop=None,
+                indirect_hops=0,
+                attempts=attempts,
+            )
+
+    def _resolve_layer(
+        self,
+        target_text: str,
+        *,
+        layer: str,
+        chain_ids: List[Tuple[str, str]],
+        indirect_count: int,
+        attempts: List[Dict[str, Any]],
+    ) -> Optional[List[Hop]]:
+        """Resolve one next-hop address to a list of hops ending at a tail.
+
+        Returns the hop list (first hop is the candidate chosen at this layer,
+        last hop is an unflagged ordinary route) or ``None`` when every
+        candidate at this layer failed.
+        """
+        try:
+            target = ipaddress.IPv4Address(target_text.strip())
+        except ValueError as exc:
+            attempts.append(
+                self._attempt(
+                    layer, target_text, "invalid_next_hop", f"next hop is not a valid IPv4 address: {exc}"
+                )
+            )
+            return None
+
+        candidates = self._matching_candidates(target)
+        if not candidates:
+            attempts.append(
+                self._attempt(
+                    layer,
+                    str(target),
+                    "unresolvable",
+                    f"no route contains next hop {target}",
+                )
+            )
+            return None
+
+        for route, nb in candidates:
+            rid = self._route_id(nb, route)
+            if rid in chain_ids:
+                attempts.append(
+                    self._attempt(
+                        layer,
+                        str(target),
+                        "loop",
+                        f"candidate {nb.name} route {route.prefix} is already on the "
+                        "chain; skipping to the next candidate",
+                        route,
+                        nb,
+                    )
+                )
+                continue
+
+            if not route.recursive:
+                # Reached the unflagged ordinary route: chain terminates here.
+                return [self._hop(0, "tail", route, nb)]
+
+            new_count = indirect_count + 1
+            if new_count > MAX_INDIRECT_HOPS:
+                attempts.append(
+                    self._attempt(
+                        layer,
+                        str(target),
+                        "max_indirect_hops",
+                        f"candidate {nb.name} route {route.prefix} would make the chain "
+                        f"contain {new_count} indirect hops (limit {MAX_INDIRECT_HOPS}); "
+                        "skipping to the next candidate",
+                        route,
+                        nb,
+                    )
+                )
+                continue
+
+            downstream = self._resolve_layer(
+                route.next_hop,
+                layer=f"{layer} -> {route.prefix}",
+                chain_ids=chain_ids + [rid],
+                indirect_count=new_count,
+                attempts=attempts,
+            )
+            if downstream is not None:
+                current = self._hop(0, "recursive", route, nb)
+                return [current] + [
+                    Hop(
+                        index=i + 1,
+                        kind=h.kind,
+                        neighbour=h.neighbour,
+                        prefix=h.prefix,
+                        length=h.length,
+                        next_hop=h.next_hop,
+                        priority=h.priority,
+                        stale=h.stale,
+                        recursive=h.recursive,
+                    )
+                    for i, h in enumerate(downstream)
+                ]
+            attempts.append(
+                self._attempt(
+                    layer,
+                    str(target),
+                    "chain_unresolved",
+                    f"recursive candidate {nb.name} route {route.prefix} via "
+                    f"{route.next_hop} did not reach an ordinary route; trying next candidate",
+                    route,
+                    nb,
+                )
+            )
+        return None
 
     # -- snapshot ----------------------------------------------------------
 
@@ -515,6 +877,7 @@ class Drill:
                         "next_hop": r.next_hop,
                         "session": r.session,
                         "stale": not r.refreshed,
+                        "recursive": r.recursive,
                         "announced_at": r.announced_at,
                         "refreshed_at": r.refreshed_at,
                     }
